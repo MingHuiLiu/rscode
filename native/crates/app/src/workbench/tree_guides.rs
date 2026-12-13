@@ -2,6 +2,7 @@
 //! and sticky scroll (`workbench.tree.enableStickyScroll`, `stickyScrollMaxItemCount`).
 
 use std::time::Duration;
+use std::rc::Rc;
 
 use gpui::{AnyElement, Context, Div, DispatchPhase, MouseButton, MouseDownEvent, Rgba, SharedString, Window, canvas, div, point, prelude::*, px};
 use serde_json::json;
@@ -18,7 +19,8 @@ const GUIDES_LEFT: f32 = 16.;
 
 /// The indent guides of one render of a tree: the depths of its rows and the rows whose guides are active.
 pub struct TreeGuides {
-    depths: Vec<usize>,
+    depths: Rc<[usize]>,
+    parents: Option<Rc<[Option<usize>]>>,
     active_parents: Vec<usize>,
     mode: GuidesMode,
     indent: f32,
@@ -42,7 +44,19 @@ impl TreeGuides {
         if self.mode == GuidesMode::None {
             return None;
         }
-        let guides = indent_guides(&self.depths, index, &self.active_parents);
+        let guides = match &self.parents {
+            None => indent_guides(&self.depths, index, &self.active_parents),
+            Some(parents) => {
+                let mut guides = Vec::new();
+                let mut row = index;
+                while let Some(parent) = parents[row] {
+                    guides.push(self.active_parents.contains(&parent));
+                    row = parent;
+                }
+                guides.reverse();
+                guides
+            }
+        };
         if guides.is_empty() {
             return None;
         }
@@ -60,6 +74,19 @@ impl TreeGuides {
     }
 }
 
+/// The same parent relation as list_tree::parent, built in a single pass over the flattened rows.
+pub(super) fn row_parents(depths: &[usize]) -> Vec<Option<usize>> {
+    let mut stack: Vec<usize> = Vec::new();
+    depths.iter().enumerate().map(|(index, depth)| {
+        while stack.last().is_some_and(|&parent| depths[parent] >= *depth) {
+            stack.pop();
+        }
+        let parent = stack.last().copied();
+        stack.push(index);
+        parent
+    }).collect()
+}
+
 impl Workbench {
     /// abstractTree.ts `style`: inactive guides show while the pointer is over the list (or always), active ones
     /// always, in `tree.inactiveIndentGuidesStroke` and `tree.indentGuidesStroke`.
@@ -72,7 +99,8 @@ impl Workbench {
         let inactive = self.color("tree.inactiveIndentGuidesStroke");
         TreeGuides {
             active_parents: active_guide_parents(&depths, active),
-            depths,
+            depths: depths.into(),
+            parents: None,
             mode,
             indent: self.tree_indent(),
             inactive: Rgba { a: inactive.a * opacity, ..inactive },
@@ -86,7 +114,29 @@ impl Workbench {
     pub(super) fn tree_guides_in_group(&self, group: SharedString, depths: Vec<usize>, active: &[usize]) -> TreeGuides {
         TreeGuides {
             active_parents: active_guide_parents(&depths, active),
+            depths: depths.into(),
+            parents: None,
+            mode: self.guides_mode(),
+            indent: self.tree_indent(),
+            inactive: self.color("tree.inactiveIndentGuidesStroke"),
+            active: self.color("tree.indentGuidesStroke"),
+            hover_group: Some(group),
+        }
+    }
+
+    /// The Changes list keeps this index with its cached rows, so a viewport render is independent of sibling count.
+    pub(super) fn tree_guides_in_group_indexed(&self, group: SharedString, depths: Rc<[usize]>, parents: Rc<[Option<usize>]>, active: &[usize]) -> TreeGuides {
+        let mut active_parents = Vec::new();
+        for &index in active {
+            let owner = if depths.get(index + 1).is_some_and(|depth| *depth > depths[index]) { Some(index) } else { parents[index] };
+            if let Some(owner) = owner.filter(|owner| !active_parents.contains(owner)) {
+                active_parents.push(owner);
+            }
+        }
+        TreeGuides {
             depths,
+            parents: Some(parents),
+            active_parents,
             mode: self.guides_mode(),
             indent: self.tree_indent(),
             inactive: self.color("tree.inactiveIndentGuidesStroke"),
@@ -229,4 +279,12 @@ impl Workbench {
         }
         if over { progress } else { 1. - progress }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_scm_guide_parents_match_tree_parent() {
+    let depths = [1, 1, 2, 3, 3, 2, 4, 1, 2];
+    let parents = row_parents(&depths);
+    assert_eq!(parents, (0..depths.len()).map(|index| crate::list_tree::parent(&depths, index)).collect::<Vec<_>>());
 }

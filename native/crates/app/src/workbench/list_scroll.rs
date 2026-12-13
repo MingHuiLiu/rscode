@@ -164,6 +164,7 @@ impl Workbench {
             ListId::ParameterHints => ListScroller::Div(self.parameter_hints.body_scroll.clone()),
             ListId::QuickInput => ListScroller::List(self.quick_inputs.list.clone()),
             ListId::Suggest => self.suggest_list_scroller(),
+            ListId::Scrollable("scm-list") => ListScroller::List(self.scm.changes_list.clone()),
             ListId::Scrollable(id) | ListId::Page(id) => ListScroller::Div(self.scrollable_handle(id)),
             ListId::MultiDiff(model) => self.multi_diff_list_scroller(model),
         }
