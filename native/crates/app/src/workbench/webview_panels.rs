@@ -275,7 +275,14 @@ impl Workbench {
     /// given that color, shows through the page instead.
     pub(super) fn webview_body(&self, matches: impl Fn(&WebviewPanel) -> bool, background: gpui::Rgba) -> Div {
         let panel = self.webview_panels.panels.iter().find(|panel| matches(panel));
-        let webview = panel.filter(|panel| !panel.covered).and_then(|panel| panel.webview.as_ref());
+        let webview = panel.and_then(|panel| panel.webview.as_ref());
+        if let Some(error) = webview.and_then(Webview::failure) {
+            return self.webview_error_body(&error);
+        }
+        if !webview::supported() {
+            return self.webview_error_body("The native Webview runtime is unavailable.");
+        }
+        let webview = webview.filter(|_| panel.is_some_and(|panel| !panel.covered));
         let element = webview.and_then(Webview::element);
         let view = webview.filter(|_| element.is_none()).map(Webview::view);
         let placed = panel.map(|panel| panel.bounds.clone());
@@ -302,6 +309,13 @@ impl Workbench {
                 .size_full(),
             )
             .children(element.map(|element| div().absolute().top_0().left_0().size_full().child(element)))
+    }
+
+    pub(super) fn webview_error_body(&self, error: &str) -> Div {
+        div().flex_1().min_h_0().min_w_0().flex().flex_col().justify_center().items_center().gap(gpui::px(8.)).p(gpui::px(16.)).text_color(self.foreground_or("editor.foreground"))
+            .child("Unable to Load Preview")
+            .child(div().max_w_full().child(error.to_owned()))
+            .child("Close and reopen the editor to retry.")
     }
 
     /// Native views draw over GPUI's layer: a quick input, menu or dialog on top of a webview would be hidden.
@@ -338,7 +352,7 @@ impl Workbench {
             // GPUI draws what it paints later over an element's view (macOS): only a native view placed over GPUI hides.
             panel.covered = !panel.has_element() && (covered || modal.as_ref().is_some_and(|modal| !panel.covers(modal)));
             match (&panel.webview, shown) {
-                (Some(webview), true) if panel.covered => webview.hide(),
+                (Some(webview), true) if panel.covered || webview.failure().is_some() => webview.hide(),
                 (Some(webview), true) if gpui_focused => webview.release_keyboard(),
                 (Some(webview), false) if panel.retain_context_when_hidden => webview.hide(),
                 (Some(_), false) => panel.webview = None,
@@ -604,6 +618,14 @@ impl Workbench {
                 let anchor = Bounds::new(origin + press, gpui::Size::default());
                 self.webview_panels.context_menu_panel = Some(event.id.clone());
                 self.show_context_menu(crate::menus::MenuId::WebviewContext, &context, anchor, vec![Value::Object(arg)], window, cx);
+            }
+            "native-load-error" => {
+                if let Some(webview) = &panel.webview
+                    && webview.failure().is_some()
+                {
+                    webview.hide();
+                    cx.notify();
+                }
             }
             "fatal-error" => eprintln!("[webview] {}: {}", event.id, data["message"].as_str().unwrap_or_default()),
             _ => {}
