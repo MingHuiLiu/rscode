@@ -886,7 +886,14 @@ impl Workbench {
                 if self.scm.reveal_selected.take()
                     && let Some(index) = active
                 {
-                    self.scm.changes_list.scroll_to_reveal_item(index);
+                    let list = &self.scm.changes_list;
+                    // A distant row may not have been measured yet. Anchor it by index instead of
+                    // asking the height-based reveal to locate an item with an unknown height.
+                    if list.bounds_for_item(index).is_none() {
+                        list.scroll_to(gpui::ListOffset { item_ix: index, offset_in_item: px(0.) });
+                    } else {
+                        list.scroll_to_reveal_item(index);
+                    }
                 }
                 let group = gpui::SharedString::from("scm-list");
                 let guides = self.tree_guides_in_group_indexed(group.clone(), rows.depths.clone(), rows.parents.clone(), active.as_slice());

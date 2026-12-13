@@ -76,6 +76,7 @@ pub(crate) struct StateInner {
     pub(crate) version: crate::fast::dependencies::StateVersion,
     pub(crate) fast_measure: crate::fast::list_measure::DeferredMeasure,
     pub(crate) whole_pixel_item_heights: bool,
+    uniform_item_height_hint: Option<Pixels>,
 }
 
 #[derive(Clone, Copy)]
@@ -331,6 +332,7 @@ impl ListState {
             version: crate::fast::dependencies::StateVersion::default(),
             fast_measure: crate::fast::list_measure::DeferredMeasure::default(),
             whole_pixel_item_heights: false,
+            uniform_item_height_hint: None,
         })));
         state.splice(0..0, item_count);
         state
@@ -393,6 +395,7 @@ impl ListState {
         };
         let mut state = self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
+        state.uniform_item_height_hint = Some(height);
         let new_items = state
             .items
             .iter()
@@ -1677,9 +1680,12 @@ impl Element for List {
             .is_none_or(|width| width != bounds.size.width - padding.along(Axis::Horizontal))
             && !crate::fast::list_measure::defers_width_change(state)
         {
+            // Explicit uniform hints remain valid estimates after the first layout and a resize.
+            // Actual row heights are still measured at the new width.
+            let hint = state.uniform_item_height_hint.map(|height| size(px(0.), height));
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: hint,
                     focus_handle: item.focus_handle(),
                 }),
                 (),

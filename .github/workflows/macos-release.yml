@@ -1,6 +1,6 @@
 name: macOS Release
 
-# Run when this workflow is first installed, or manually for a subsequent release.
+# Rebuild after changes to this workflow; manual dispatch is also supported.
 on:
   push:
     branches: [main]
@@ -59,7 +59,8 @@ jobs:
           test -f "$reference/Visual Studio Code.app/Contents/Info.plist"
           mv "$reference/Visual Studio Code.app" "$reference/Code - OSS.app"
           echo "REF=$RUNNER_TEMP/vscode-reference" >> "$GITHUB_ENV"
-          echo "VSCODE_GPUI_EXTENSIONS=$reference/Code - OSS.app/Contents/Resources/app/extensions" >> "$GITHUB_ENV"
+          # Use the compiled open-source built-ins rather than redistributing the reference binary's extensions.
+          echo "VSCODE_GPUI_EXTENSIONS=$GITHUB_WORKSPACE/upstream/extensions" >> "$GITHUB_ENV"
       - name: Package and verify Apple silicon app
         run: |
           export PRODUCT="$(printf '{"release":%s,"updateUrl":"https://github.com/%s/releases","releaseNotesUrl":"https://github.com/%s/releases"}' "$BUILD_NUMBER" "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY")"
