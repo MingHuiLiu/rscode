@@ -3,6 +3,9 @@
 //! `scm/title` actions, the activity bar badge and the status bar entries of the active repository.
 
 use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::path::PathBuf;
 
 use gpui::{Bounds, ClickEvent, Context, Div, FocusHandle, MouseButton, MouseDownEvent, Rgba, Window, div, img, prelude::*, px};
 use serde_json::{Value, json};
@@ -26,11 +29,43 @@ pub(super) const ROW_HEIGHT: f32 = 22.;
 pub(super) const INDENT: f32 = 8.;
 pub(super) const TWISTIE: f32 = 16.;
 
-/// A row of the Changes view with its tree depth (abstractTree.ts, from 1) and whether it is the selected one.
+/// A lightweight row of the Changes view. Only the list's viewport turns these into GPUI elements.
 struct ScmRow {
+    provider: u64,
+    level: usize,
     depth: usize,
-    selected: bool,
-    element: gpui::AnyElement,
+    kind: ScmRowKind,
+}
+
+enum ScmRowKind {
+    Repository,
+    Input,
+    Action,
+    Group(usize),
+    Folder(usize, PathBuf, String, usize),
+    Resource(usize, usize, Option<usize>),
+}
+
+#[derive(PartialEq, Eq)]
+struct ScmRowsKey {
+    generation: u64,
+    providers: Vec<u64>,
+    focused: Option<u64>,
+    repositories: bool,
+    action_button: bool,
+    tree: bool,
+    sort: String,
+    compact: bool,
+    collapsed: HashSet<(u64, u64)>,
+    collapsed_repositories: HashSet<u64>,
+    collapsed_folders: HashSet<(u64, u64, PathBuf)>,
+}
+
+struct ScmRows {
+    key: ScmRowsKey,
+    rows: Vec<ScmRow>,
+    depths: Vec<usize>,
+    selection_indices: HashMap<(u64, u64, Option<u64>), usize>,
 }
 
 /// scmViewService.ts `ISCMViewServiceState` but its sort key: the repositories by `getProviderStorageKey` and the
@@ -106,6 +141,9 @@ pub struct ScmView {
     revealed_editor: Option<(String, std::path::PathBuf)>,
     revealed_repositories: Vec<u64>,
     reveal_selected: std::cell::Cell<bool>,
+    rows_generation: u64,
+    changes_rows: RefCell<Option<Rc<ScmRows>>>,
+    pub(super) changes_list: gpui::ListState,
 }
 
 impl ScmView {
@@ -138,6 +176,9 @@ impl ScmView {
             revealed_editor: None,
             revealed_repositories: Vec::new(),
             reveal_selected: std::cell::Cell::new(false),
+            rows_generation: 0,
+            changes_rows: RefCell::new(None),
+            changes_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
         }
     }
 }
@@ -198,6 +239,11 @@ impl Workbench {
             ScmChange::None => return Outcome::done(),
             ScmChange::Registered(handle) => self.scm_registered(handle, args.get(6).cloned().unwrap_or(Value::Null), cx),
             ScmChange::Changed => {}
+        }
+        // Only changes that can alter row identity, ordering or visibility invalidate the flattened list.
+        if matches!(method, "$registerSourceControl" | "$unregisterSourceControl" | "$updateSourceControl" | "$registerGroups" | "$updateGroup" | "$unregisterGroup" | "$spliceResourceStates" | "$setInputBoxVisibility") {
+            self.scm.rows_generation += 1;
+            self.scm.changes_rows.borrow_mut().take();
         }
         if method == "$spliceResourceStates" {
             self.scm_group_resources_changed(cx);
@@ -823,67 +869,114 @@ impl Workbench {
         let body = match providers.is_empty() {
             true => div().flex().flex_col().children(self.view_welcome(super::views_welcome::SCM_VIEW, window, cx)).into_any_element(),
             false => {
-                let mut rows = Vec::new();
-                for provider in &providers {
-                    if show_repositories {
-                        rows.push(ScmRow { depth: 1, selected: false, element: self.scm_repository_row(provider, providers.len(), window, cx).into_any_element() });
-                        if self.scm.collapsed_repositories.contains(&provider.handle) {
-                            continue;
-                        }
-                    }
-                    self.push_scm_repository_children(&mut rows, provider, providers.len(), usize::from(show_repositories), window, cx);
-                }
-                let depths = rows.iter().map(|row| row.depth).collect();
-                let active: Vec<usize> = rows.iter().enumerate().filter(|(_, row)| row.selected).map(|(index, _)| index).collect();
+                let rows = self.scm_changes_rows(&providers, show_repositories);
+                let active = self.scm.selected.and_then(|selected| rows.selection_indices.get(&selected).copied());
                 if self.scm.reveal_selected.take()
-                    && let Some(index) = active.first()
+                    && let Some(index) = active
                 {
-                    self.scrollable_handle("scm-list").scroll_to_item(*index);
+                    self.scm.changes_list.scroll_to_reveal_item(index);
                 }
                 let group = gpui::SharedString::from("scm-list");
-                let guides = self.tree_guides_in_group(group.clone(), depths, &active);
+                let guides = self.tree_guides_in_group(group.clone(), rows.depths.clone(), active.as_slice());
                 let inset = self.pane_row_inset();
-                // modernUI padding.css: the rows sit `pane_row_inset` in from the pane's edges, the guides from the row.
-                let rows = rows.into_iter().enumerate().map(|(index, row)| div().relative().mx(px(inset)).child(row.element).children(guides.row(index, 0.)));
-                self.scrollable("scm-list", None, div().id("scm-list").debug_selector(|| "scm-list".into()).group(group).track_focus(&self.scm.list_focus).children(rows), cx).flex_1().into_any_element()
+                let list = gpui::list(self.scm.changes_list.clone(), cx.processor(move |workbench: &mut Workbench, index: usize, window, cx| {
+                    let row = &rows.rows[index];
+                    let element = workbench.render_scm_change_row(row, rows.key.providers.len(), window, cx);
+                    div().w_full().child(div().relative().mx(px(inset)).child(element).children(guides.row(index, 0.))).into_any_element()
+                })).size_full();
+                div().id("scm-list").debug_selector(|| "scm-list".into()).group(group).track_focus(&self.scm.list_focus).relative().flex_1().min_h_0().min_w_0().child(list).child(self.list_scroll_layer(super::list_scroll::ListId::Scrollable("scm-list"), cx)).into_any_element()
             }
         };
         ViewPane { id: SCM_CHANGES_VIEW, title: "Changes".into(), description: None, actions: Some(actions.into_any_element()), draws_more: true, show_actions, body }
     }
 
-    /// A repository's input, action button (`scm.showActionButton`) and groups; the groups show when some has
-    /// changes, or for the only repository without an action button.
-    fn push_scm_repository_children(&self, rows: &mut Vec<ScmRow>, provider: &Provider, repository_count: usize, level: usize, window: &Window, cx: &mut Context<Self>) {
-        if provider.input.visible {
-            rows.push(ScmRow { depth: 1 + level, selected: false, element: self.scm_input_row(provider, level, window, cx).into_any_element() });
+    /// Cache the flattened rows, not their elements. A scroll or commit message edit does not sort or rebuild the tree.
+    fn scm_changes_rows(&self, providers: &[&Provider], show_repositories: bool) -> Rc<ScmRows> {
+        let key = ScmRowsKey {
+            generation: self.scm.rows_generation,
+            providers: providers.iter().map(|provider| provider.handle).collect(),
+            focused: self.scm.focused,
+            repositories: show_repositories,
+            action_button: self.setting("scm.showActionButton") != json!(false),
+            tree: self.scm_tree_mode(),
+            sort: self.scm_sort_key(),
+            compact: self.setting("scm.compactFolders") != json!(false),
+            collapsed: self.scm.collapsed.clone(),
+            collapsed_repositories: self.scm.collapsed_repositories.clone(),
+            collapsed_folders: self.scm.collapsed_folders.clone(),
+        };
+        if let Some(cached) = self.scm.changes_rows.borrow().as_ref().filter(|cached| cached.key == key) {
+            return cached.clone();
         }
-        let button = provider.action_button.as_ref().filter(|button| button["command"].is_object() && self.setting("scm.showActionButton") != json!(false));
-        if let Some(button) = button {
-            rows.push(ScmRow { depth: 1 + level, selected: false, element: self.scm_action_button(provider.handle, button, level, cx).into_any_element() });
-        }
-        let has_some_changes = provider.groups.iter().any(|group| !group.resources.is_empty());
-        if !has_some_changes && !(repository_count == 1 && button.is_none()) {
-            return;
-        }
-        for group in provider.groups.iter().filter(|group| !(group.hide_when_empty && group.resources.is_empty())) {
-            let selected = self.scm.selected == Some((provider.handle, group.handle, None));
-            rows.push(ScmRow { depth: 1 + level, selected, element: self.scm_group_row(provider, group, level, window, cx).into_any_element() });
-            if self.scm.collapsed.contains(&(provider.handle, group.handle)) {
+        let mut rows = Vec::new();
+        let mut selection_indices = HashMap::new();
+        let level = usize::from(show_repositories);
+        for provider in providers {
+            let handle = provider.handle;
+            if show_repositories {
+                rows.push(ScmRow { provider: handle, level: 0, depth: 1, kind: ScmRowKind::Repository });
+                if key.collapsed_repositories.contains(&handle) {
+                    continue;
+                }
+            }
+            if provider.input.visible {
+                rows.push(ScmRow { provider: handle, level, depth: 1 + level, kind: ScmRowKind::Input });
+            }
+            let button = provider.action_button.as_ref().is_some_and(|button| button["command"].is_object() && key.action_button);
+            if button {
+                rows.push(ScmRow { provider: handle, level, depth: 1 + level, kind: ScmRowKind::Action });
+            }
+            let has_some_changes = provider.groups.iter().any(|group| !group.resources.is_empty());
+            if !has_some_changes && !(providers.len() == 1 && !button) {
                 continue;
             }
-            let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
-            let collapsed = |folder: &std::path::Path| self.scm.collapsed_folders.contains(&(provider.handle, group.handle, folder.to_path_buf()));
-            let tree = self.scm_tree_mode();
-            for row in self.scm_rows(&root, &group.resources, &collapsed) {
-                rows.push(match row {
-                    TreeRow::Folder { path, label, depth } => ScmRow { depth: 2 + level + depth, selected: false, element: self.scm_folder_row(provider, group, path, label, depth + level, window, cx).into_any_element() },
-                    TreeRow::Resource { index, depth } => {
-                        let resource = &group.resources[index];
-                        let selected = self.scm.selected == Some((provider.handle, group.handle, Some(resource.handle)));
-                        let element = self.scm_resource_row(provider, group, resource, tree.then_some(depth), level, window, cx).into_any_element();
-                        ScmRow { depth: 2 + level + if tree { depth } else { 0 }, selected, element }
-                    }
-                });
+            let root = uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
+            for (group_index, group) in provider.groups.iter().enumerate().filter(|(_, group)| !(group.hide_when_empty && group.resources.is_empty())) {
+                selection_indices.insert((handle, group.handle, None), rows.len());
+                rows.push(ScmRow { provider: handle, level, depth: 1 + level, kind: ScmRowKind::Group(group_index) });
+                if key.collapsed.contains(&(handle, group.handle)) {
+                    continue;
+                }
+                let collapsed = |folder: &std::path::Path| key.collapsed_folders.contains(&(handle, group.handle, folder.to_path_buf()));
+                for row in self.scm_rows(&root, &group.resources, &collapsed) {
+                    let (depth, kind) = match row {
+                        TreeRow::Folder { path, label, depth } => (2 + level + depth, ScmRowKind::Folder(group_index, path, label, depth)),
+                        TreeRow::Resource { index, depth } => {
+                            selection_indices.insert((handle, group.handle, Some(group.resources[index].handle)), rows.len());
+                            (2 + level + if key.tree { depth } else { 0 }, ScmRowKind::Resource(group_index, index, key.tree.then_some(depth)))
+                        }
+                    };
+                    rows.push(ScmRow { provider: handle, level, depth, kind });
+                }
+            }
+        }
+        let depths = rows.iter().map(|row| row.depth).collect();
+        // Height hints keep the scrollbar usable before off-screen rows have been measured. Input and action rows
+        // are taller than resource rows and are measured by GPUI when needed. Keep the focused input alive off-screen.
+        let scroll = self.scm.changes_list.logical_scroll_top();
+        self.scm.changes_list.reset(0);
+        self.scm.changes_list.splice_focusable(0..0, rows.iter().map(|row| {
+            (matches!(row.kind, ScmRowKind::Input) && key.focused == Some(row.provider)).then(|| self.scm.input_focus.clone())
+        }));
+        drop(self.scm.changes_list.clone().with_uniform_item_height(px(ROW_HEIGHT)));
+        self.scm.changes_list.scroll_to(scroll);
+        let cached = Rc::new(ScmRows { key, rows, depths, selection_indices });
+        *self.scm.changes_rows.borrow_mut() = Some(cached.clone());
+        cached
+    }
+
+    fn render_scm_change_row(&self, row: &ScmRow, repository_count: usize, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(provider) = self.scm.model.provider(row.provider) else { return div().into_any_element() };
+        let level = row.level;
+        match &row.kind {
+            ScmRowKind::Repository => self.scm_repository_row(provider, repository_count, window, cx).into_any_element(),
+            ScmRowKind::Input => self.scm_input_row(provider, level, window, cx).into_any_element(),
+            ScmRowKind::Action => provider.action_button.as_ref().map_or_else(|| div().into_any_element(), |button| self.scm_action_button(provider.handle, button, level, cx).into_any_element()),
+            ScmRowKind::Group(group) => self.scm_group_row(provider, &provider.groups[*group], level, window, cx).into_any_element(),
+            ScmRowKind::Folder(group, path, label, depth) => self.scm_folder_row(provider, &provider.groups[*group], path.clone(), label.clone(), depth + level, window, cx).into_any_element(),
+            ScmRowKind::Resource(group, index, depth) => {
+                let group = &provider.groups[*group];
+                self.scm_resource_row(provider, group, &group.resources[*index], *depth, level, window, cx).into_any_element()
             }
         }
     }

@@ -576,3 +576,32 @@ fn the_horizontal_activity_bar_shows_scm_count_and_progress(cx: &mut TestAppCont
     });
     assert!(badge(cx).is_none());
 }
+
+/// A large Changes list must keep all resources addressable without constructing off-screen elements.
+#[gpui::test]
+fn scm_large_changes_virtualize_rows_and_reuse_the_projection(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-large-changes", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w"), window, cx));
+        let groups = json!([[1, "changes", "Changes", {}]]);
+        let resources: Vec<Value> = (0..10_000).map(|index| json!([index, {"scheme": "file", "path": format!("/w/file-{index:05}.txt")}, [], "", false, false, null, null])).collect();
+        drop(workbench.handle_scm_request("$registerGroups", &[json!(0), groups, json!([[1, [[0, 0, resources]]]])], window, cx));
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("scm-resource-0-1-0").is_some());
+    assert!(cx.debug_bounds("scm-resource-0-1-9999").is_none());
+    workbench.update_in(cx, |workbench, _, cx| {
+        let providers = workbench.visible_scm_providers();
+        let before = workbench.scm_changes_rows(&providers, false);
+        let after = workbench.scm_changes_rows(&providers, false);
+        assert!(std::rc::Rc::ptr_eq(&before, &after));
+        assert_eq!(before.selection_indices.len(), 10_001);
+        workbench.scm.selected = Some((0, 1, Some(9999)));
+        workbench.scm.reveal_selected.set(true);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("scm-resource-0-1-9999").is_some());
+}

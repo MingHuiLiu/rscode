@@ -3,6 +3,7 @@
 //! workspace storage, `scm.defaultViewMode` when unset.
 
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 
 use gpui::{Bounds, ClickEvent, Context, Div, MouseButton, MouseDownEvent, Stateful, Window, div, prelude::*, px};
 use serde_json::{Value, json};
@@ -111,7 +112,7 @@ impl Workbench {
     }
 
     /// `scm.viewSortKey` in workspace storage, `scm.defaultViewSortKey` when unset.
-    fn scm_sort_key(&self) -> String {
+    pub(super) fn scm_sort_key(&self) -> String {
         let stored = self.workspace_storage.lock().unwrap().get(VIEW_SORT_KEY).map(str::to_string);
         stored.unwrap_or_else(|| self.setting("scm.defaultViewSortKey").as_str().unwrap_or("path").to_string())
     }
@@ -145,18 +146,23 @@ pub fn folder_resources(folder: &Path, paths: &[PathBuf]) -> Vec<usize> {
 }
 
 fn collect(nodes: &[(usize, &[String])], resources: &mut Vec<usize>) {
-    let mut names: Vec<&String> = Vec::new();
-    for (_, parts) in nodes {
-        if !names.contains(&&parts[0]) {
-            names.push(&parts[0]);
-        }
+    // Bucket by first component in insertion order rather than scanning all siblings once per name.
+    let mut positions = HashMap::new();
+    let mut buckets: Vec<Vec<(usize, &[String])>> = Vec::new();
+    for (index, parts) in nodes {
+        let position = *positions.entry(&parts[0]).or_insert_with(|| {
+            buckets.push(Vec::new());
+            buckets.len() - 1
+        });
+        buckets[position].push((*index, &parts[1..]));
     }
-    for name in names {
+    for bucket in buckets {
         let mut deeper = Vec::new();
-        for (index, parts) in nodes.iter().filter(|(_, parts)| parts[0] == *name) {
-            match parts.len() {
-                1 => resources.push(*index),
-                _ => deeper.push((*index, &parts[1..])),
+        for (index, parts) in bucket {
+            if parts.is_empty() {
+                resources.push(index);
+            } else {
+                deeper.push((index, parts));
             }
         }
         collect(&deeper, resources);
@@ -166,16 +172,18 @@ fn collect(nodes: &[(usize, &[String])], resources: &mut Vec<usize>) {
 /// `SCMTreeSorter` in list mode.
 pub fn list_rows(resources: &[Resource], sort_key: &str) -> Vec<TreeRow> {
     let mut order: Vec<usize> = (0..resources.len()).collect();
+    let paths: Vec<PathBuf> = resources.iter().map(resource_path).collect();
+    let names: Vec<_> = paths.iter().map(|path| path.file_name().unwrap_or_default().to_string_lossy()).collect();
+    let labels: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
     order.sort_by(|&a, &b| {
         let (one, other) = (&resources[a], &resources[b]);
-        let name = |resource: &Resource| resource_path(resource).file_name().unwrap_or_default().to_string_lossy().into_owned();
         if sort_key == "name" {
-            return compare_file_names(&name(one), &name(other));
+            return compare_file_names(&names[a], &names[b]);
         }
         if sort_key == "status" && one.tooltip != other.tooltip {
             return one.tooltip.cmp(&other.tooltip);
         }
-        compare_paths(&resource_path(one).to_string_lossy(), &resource_path(other).to_string_lossy())
+        compare_paths(&labels[a], &labels[b])
     });
     order.into_iter().map(|index| TreeRow::Resource { index, depth: 0 }).collect()
 }
@@ -183,7 +191,7 @@ pub fn list_rows(resources: &[Resource], sort_key: &str) -> Vec<TreeRow> {
 /// A `ResourceTree` folder: its child folders by name and its resources.
 #[derive(Default)]
 struct Folder {
-    folders: Vec<(String, Folder)>,
+    folders: HashMap<String, Folder>,
     resources: Vec<usize>,
 }
 
@@ -195,14 +203,7 @@ pub fn tree_rows(root: &Path, paths: &[PathBuf], compact: bool, collapsed: &dyn 
         let mut folder = &mut top;
         let parts: Vec<String> = relative.parent().into_iter().flat_map(|parent| parent.components()).map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
         for part in parts {
-            let position = match folder.folders.iter().position(|(name, _)| *name == part) {
-                Some(position) => position,
-                None => {
-                    folder.folders.push((part, Folder::default()));
-                    folder.folders.len() - 1
-                }
-            };
-            folder = &mut folder.folders[position].1;
+            folder = folder.folders.entry(part).or_default();
         }
         folder.resources.push(index);
     }
@@ -212,15 +213,15 @@ pub fn tree_rows(root: &Path, paths: &[PathBuf], compact: bool, collapsed: &dyn 
 }
 
 fn push_children(folder: &Folder, path: PathBuf, depth: usize, paths: &[PathBuf], compact: bool, collapsed: &dyn Fn(&Path) -> bool, rows: &mut Vec<TreeRow>) {
-    let mut folders: Vec<&(String, Folder)> = folder.folders.iter().collect();
-    folders.sort_by(|a, b| compare_file_names(&a.0, &b.0));
+    let mut folders: Vec<_> = folder.folders.iter().collect();
+    folders.sort_by(|a, b| compare_file_names(a.0, b.0));
     for (name, child) in folders {
         let mut label = name.clone();
         let mut child_path = path.join(name);
         let mut node = child;
         // compressedObjectTreeModel.ts: a folder whose only child is a folder joins it.
         while compact && node.resources.is_empty() && node.folders.len() == 1 {
-            let (next_name, next) = &node.folders[0];
+            let (next_name, next) = node.folders.iter().next().expect("one folder");
             label = format!("{label}/{next_name}");
             child_path = child_path.join(next_name);
             node = next;
