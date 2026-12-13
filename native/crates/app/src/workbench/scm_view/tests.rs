@@ -584,7 +584,7 @@ fn scm_large_changes_virtualize_rows_and_reuse_the_projection(cx: &mut TestAppCo
     workbench.update_in(cx, |workbench, window, cx| {
         drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w"), window, cx));
         let groups = json!([[1, "changes", "Changes", {}]]);
-        let resources: Vec<Value> = (0..10_000).map(|index| json!([index, {"scheme": "file", "path": format!("/w/file-{index:05}.txt")}, [], "", false, false, null, null])).collect();
+        let resources: Vec<Value> = (0..10_000).map(|index| json!([index, {"scheme": "file", "path": format!("/w/file-{index:05}.txt")}, [null, null], "Modified", false, false, "", null, null, null])).collect();
         drop(workbench.handle_scm_request("$registerGroups", &[json!(0), groups, json!([[1, [[0, 0, resources]]]])], window, cx));
         drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
         workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);

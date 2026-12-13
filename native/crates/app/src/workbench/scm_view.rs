@@ -64,7 +64,8 @@ struct ScmRowsKey {
 struct ScmRows {
     key: ScmRowsKey,
     rows: Vec<ScmRow>,
-    depths: Vec<usize>,
+    depths: Rc<[usize]>,
+    parents: Rc<[Option<usize>]>,
     selection_indices: HashMap<(u64, u64, Option<u64>), usize>,
 }
 
@@ -143,6 +144,7 @@ pub struct ScmView {
     reveal_selected: std::cell::Cell<bool>,
     rows_generation: u64,
     changes_rows: RefCell<Option<Rc<ScmRows>>>,
+    active_resource_changes: RefCell<Option<(u64, u64, String, PathBuf, bool)>>,
     pub(super) changes_list: gpui::ListState,
 }
 
@@ -178,6 +180,7 @@ impl ScmView {
             reveal_selected: std::cell::Cell::new(false),
             rows_generation: 0,
             changes_rows: RefCell::new(None),
+            active_resource_changes: RefCell::new(None),
             changes_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
         }
     }
@@ -680,8 +683,17 @@ impl Workbench {
     fn scm_active_resource_context(&self, context: &mut HashMap<String, Value>) {
         let Some(document) = self.editors.pane_editor().map(|editor| editor.document()) else { return };
         let Some(provider) = self.scm_repository_of(&document.scheme, &document.path) else { return };
-        let is_resource = |resource: &Resource| resource.uri["scheme"] == json!(document.scheme) && resource.uri["path"].as_str().is_some_and(|path| document.path == std::path::Path::new(path));
-        let has_changes = provider.groups.iter().any(|group| group.resources.iter().any(is_resource));
+        let mut cached = self.scm.active_resource_changes.borrow_mut();
+        let has_changes = match cached.as_ref() {
+            Some((generation, handle, scheme, path, changed))
+                if *generation == self.scm.rows_generation && *handle == provider.handle && *scheme == document.scheme && *path == document.path => *changed,
+            _ => {
+                let is_resource = |resource: &Resource| resource.uri["scheme"].as_str() == Some(document.scheme.as_str()) && resource.uri["path"].as_str().is_some_and(|path| document.path == std::path::Path::new(path));
+                let changed = provider.groups.iter().any(|group| group.resources.iter().any(is_resource));
+                *cached = Some((self.scm.rows_generation, provider.handle, document.scheme.clone(), document.path.clone(), changed));
+                changed
+            }
+        };
         context.insert("scmActiveResourceHasChanges".into(), json!(has_changes));
         // mainThreadSCM.ts `MainThreadSCMProvider.id`, not the extension's `id`.
         context.insert("scmActiveResourceRepository".into(), json!(format!("scm{}", provider.handle)));
@@ -877,7 +889,7 @@ impl Workbench {
                     self.scm.changes_list.scroll_to_reveal_item(index);
                 }
                 let group = gpui::SharedString::from("scm-list");
-                let guides = self.tree_guides_in_group(group.clone(), rows.depths.clone(), active.as_slice());
+                let guides = self.tree_guides_in_group_indexed(group.clone(), rows.depths.clone(), rows.parents.clone(), active.as_slice());
                 let inset = self.pane_row_inset();
                 let list = gpui::list(self.scm.changes_list.clone(), cx.processor(move |workbench: &mut Workbench, index: usize, window, cx| {
                     let row = &rows.rows[index];
@@ -950,7 +962,8 @@ impl Workbench {
                 }
             }
         }
-        let depths = rows.iter().map(|row| row.depth).collect();
+        let depths: Rc<[usize]> = rows.iter().map(|row| row.depth).collect::<Vec<_>>().into();
+        let parents = super::tree_guides::row_parents(&depths).into();
         // Height hints keep the scrollbar usable before off-screen rows have been measured. Input and action rows
         // are taller than resource rows and are measured by GPUI when needed. Keep the focused input alive off-screen.
         let scroll = self.scm.changes_list.logical_scroll_top();
@@ -960,7 +973,7 @@ impl Workbench {
         }));
         drop(self.scm.changes_list.clone().with_uniform_item_height(px(ROW_HEIGHT)));
         self.scm.changes_list.scroll_to(scroll);
-        let cached = Rc::new(ScmRows { key, rows, depths, selection_indices });
+        let cached = Rc::new(ScmRows { key, rows, depths, parents, selection_indices });
         *self.scm.changes_rows.borrow_mut() = Some(cached.clone());
         cached
     }
@@ -1413,15 +1426,20 @@ impl Workbench {
     /// navigation): a command's icon, else its title.
     /// In a title, `bar` names the view whose action bar (actionbar.ts) the buttons are items of.
     pub(in crate::workbench) fn inline_actions(&self, menu: MenuId, bar: Option<&'static str>, context: &HashMap<String, Value>, args: Vec<Value>, foreground: Rgba, cx: &mut Context<Self>) -> Div {
+        let key = args.first().map(Value::to_string).unwrap_or_default();
+        self.inline_actions_with_args(menu, bar, context, key, Rc::new(move |_| args.clone()), foreground, cx)
+    }
+
+    pub(super) fn inline_actions_with_args(&self, menu: MenuId, bar: Option<&'static str>, context: &HashMap<String, Value>, key: String, args: Rc<dyn Fn(&Workbench) -> Vec<Value>>, foreground: Rgba, cx: &mut Context<Self>) -> Div {
         let primary = if matches!(menu, MenuId::ScmTitle | MenuId::ScmSourceControlTitle | MenuId::ViewTitle) { "navigation" } else { "inline" };
         let mut items: Vec<&crate::menus::MenuItem> = self.menus.iter().filter(|item| item.menu == menu && item.group == primary && item.when.as_ref().is_none_or(|when| when.evaluate(context))).collect();
         items.sort_by(|a, b| a.order.total_cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
         let mut buttons = div().flex().items_center();
         for item in items {
             let (id, button) = match &item.entry {
-                crate::menus::Entry::Command { id, .. } => (id.clone(), self.command_button(id, item.title.clone(), args.clone(), foreground, cx)),
+                crate::menus::Entry::Command { id, .. } => (id.clone(), self.command_button_with_args(id, self.command_icons.get(id), item.title.clone(), &key, args.clone(), foreground, cx)),
                 crate::menus::Entry::Submenu { submenu, .. } => {
-                    let button = self.submenu_button(*submenu, self.submenu_icons.get(submenu), item.title.clone(), context.clone(), args.clone(), foreground, cx);
+                    let button = self.submenu_button_with_args(*submenu, self.submenu_icons.get(submenu), item.title.clone(), context.clone(), &key, args.clone(), foreground, cx);
                     (format!("{submenu:?}"), button)
                 }
             };
@@ -1448,9 +1466,14 @@ impl Workbench {
     /// A submenu as a toolbar button (`SubmenuEntryActionViewItem`): its icon opens the submenu below it, whose
     /// commands get `args`.
     pub(in crate::workbench) fn submenu_button(&self, submenu: MenuId, icon: Option<&CommandIcon>, title: String, context: HashMap<String, Value>, args: Vec<Value>, foreground: Rgba, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let key = args.first().map(Value::to_string).unwrap_or_default();
+        self.submenu_button_with_args(submenu, icon, title, context, &key, Rc::new(move |_| args.clone()), foreground, cx)
+    }
+
+    fn submenu_button_with_args(&self, submenu: MenuId, icon: Option<&CommandIcon>, title: String, context: HashMap<String, Value>, key: &str, args: Rc<dyn Fn(&Workbench) -> Vec<Value>>, foreground: Rgba, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let measured = bounds.clone();
-        let key = format!("{submenu:?}-{}", args.first().map(Value::to_string).unwrap_or_default());
+        let key = format!("{submenu:?}-{key}");
         self.command_icon(icon, &title, foreground)
             .id(gpui::SharedString::from(format!("submenu-button-{key}")))
             .debug_selector(move || format!("submenu-button-{submenu:?}"))
@@ -1461,7 +1484,8 @@ impl Workbench {
             .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 let actions = crate::menus::menu_actions(&workbench.menus, submenu, &context);
-                workbench.show_context_menu_actions(actions, &context, bounds.get(), args.clone(), window, cx);
+                let args = args(workbench);
+                workbench.show_context_menu_actions(actions, &context, bounds.get(), args, window, cx);
             }))
             .child(gpui::canvas(move |element_bounds, _, _| measured.set(element_bounds), |_, _, _, _| {}).absolute().size_full())
             .child(self.hover_target(gpui::SharedString::from(format!("submenu-button-hover-{key}")), HoverContent::Text(title), HoverOptions::action_item()))
@@ -1473,16 +1497,22 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn command_button_with_icon(&self, id: &str, icon: Option<&crate::menus::CommandIcon>, title: String, args: Vec<Value>, foreground: Rgba, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let key = args.first().map(Value::to_string).unwrap_or_default();
+        self.command_button_with_args(id, icon, title, &key, Rc::new(move |_| args.clone()), foreground, cx)
+    }
+
+    fn command_button_with_args(&self, id: &str, icon: Option<&CommandIcon>, title: String, key: &str, args: Rc<dyn Fn(&Workbench) -> Vec<Value>>, foreground: Rgba, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let icon = self.command_icon(icon, &title, foreground);
         let command = id.to_string();
-        icon.id(gpui::SharedString::from(format!("command-button-{id}-{}", args.first().map(Value::to_string).unwrap_or_default())))
+        icon.id(gpui::SharedString::from(format!("command-button-{id}-{key}")))
             .rounded(px(4.))
             .cursor_pointer()
             .hover(|icon| icon.bg(self.color("toolbar.hoverBackground")))
             .on_mouse_down(MouseButton::Left, stop_action_mouse_down)
             .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                drop(workbench.execute_command(&command, args.clone(), window, cx));
+                let args = args(workbench);
+                drop(workbench.execute_command(&command, args, window, cx));
             }))
             .child(self.hover_target(gpui::SharedString::from(format!("command-button-hover-{id}")), HoverContent::Text(title), HoverOptions::action_item()))
     }

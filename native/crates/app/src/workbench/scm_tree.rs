@@ -59,9 +59,9 @@ impl Workbench {
         let id = gpui::SharedString::from(format!("scm-folder-{}-{}-{}", provider.handle, group.handle, key.2.display()));
         let context = self.scm_context(provider, Some(group), None, window);
         let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
-        let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
         let folder = root.join(&key.2);
-        let args: Vec<Value> = folder_resources(&folder, &paths).into_iter().map(|index| Self::resource_arg(provider, group, &group.resources[index])).collect();
+        let action_folder = key.clone();
+        let args: std::rc::Rc<dyn Fn(&Workbench) -> Vec<Value>> = std::rc::Rc::new(move |workbench| workbench.scm_folder_args(&action_folder));
         // renderCompressedElements: `fileDecorations: { colors: false, badges: true }`; labels.ts titles the label with
         // its path, then the decoration's tooltip.
         let decoration = self.file_decoration(&folder, true);
@@ -71,7 +71,7 @@ impl Workbench {
             None => crate::quick_input::path_label(&folder, None),
         };
         let hover = self.hover_target(gpui::SharedString::from(format!("{id}-hover")), super::hover::HoverContent::Text(title), super::hover::HoverOptions::mouse());
-        let actions = self.inline_actions(MenuId::ScmResourceFolderContext, None, &context, args.clone(), foreground, cx);
+        let actions = self.inline_actions_with_args(MenuId::ScmResourceFolderContext, None, &context, id.to_string(), args.clone(), foreground, cx);
         let selector = id.to_string();
         div()
             .id(id.clone())
@@ -95,7 +95,8 @@ impl Workbench {
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                 let actions = crate::menus::menu_group_actions(&workbench.menus, MenuId::ScmResourceFolderContext, &context, |group| group != "inline");
-                workbench.show_context_menu_actions(actions, &context, Bounds::new(event.position, Default::default()), args.clone(), window, cx);
+                let args = args(workbench);
+                workbench.show_context_menu_actions(actions, &context, Bounds::new(event.position, Default::default()), args, window, cx);
             }))
             .child(hover)
             .child(self.icon(if expanded { "chevron-down" } else { "chevron-right" }, TWISTIE, 16., foreground))
@@ -104,6 +105,15 @@ impl Workbench {
             .child(div().flex_1().min_w_0().ml(px(label_margin)).overflow_hidden().whitespace_nowrap().child(label))
             .child(div().invisible().group_hover(id, |actions| actions.visible()).child(actions))
             .children(badge)
+    }
+
+    /// Resolve the current folder's resources only when an action is invoked, never while rendering a row.
+    fn scm_folder_args(&self, key: &(u64, u64, PathBuf)) -> Vec<Value> {
+        let Some(provider) = self.scm.model.provider(key.0) else { return Vec::new() };
+        let Some(group) = provider.groups.iter().find(|group| group.handle == key.1) else { return Vec::new() };
+        let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
+        let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
+        folder_resources(&root.join(&key.2), &paths).into_iter().map(|index| Self::resource_arg(provider, group, &group.resources[index])).collect()
     }
 
     pub(super) fn scm_tree_mode(&self) -> bool {
@@ -191,7 +201,8 @@ pub fn list_rows(resources: &[Resource], sort_key: &str) -> Vec<TreeRow> {
 /// A `ResourceTree` folder: its child folders by name and its resources.
 #[derive(Default)]
 struct Folder {
-    folders: HashMap<String, Folder>,
+    folders: Vec<(String, Folder)>,
+    folder_indices: HashMap<String, usize>,
     resources: Vec<usize>,
 }
 
@@ -203,7 +214,16 @@ pub fn tree_rows(root: &Path, paths: &[PathBuf], compact: bool, collapsed: &dyn 
         let mut folder = &mut top;
         let parts: Vec<String> = relative.parent().into_iter().flat_map(|parent| parent.components()).map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
         for part in parts {
-            folder = folder.folders.entry(part).or_default();
+            let position = match folder.folder_indices.get(&part) {
+                Some(&position) => position,
+                None => {
+                    let position = folder.folders.len();
+                    folder.folder_indices.insert(part.clone(), position);
+                    folder.folders.push((part, Folder::default()));
+                    position
+                }
+            };
+            folder = &mut folder.folders[position].1;
         }
         folder.resources.push(index);
     }
@@ -214,14 +234,14 @@ pub fn tree_rows(root: &Path, paths: &[PathBuf], compact: bool, collapsed: &dyn 
 
 fn push_children(folder: &Folder, path: PathBuf, depth: usize, paths: &[PathBuf], compact: bool, collapsed: &dyn Fn(&Path) -> bool, rows: &mut Vec<TreeRow>) {
     let mut folders: Vec<_> = folder.folders.iter().collect();
-    folders.sort_by(|a, b| compare_file_names(a.0, b.0));
+    folders.sort_by(|a, b| compare_file_names(&a.0, &b.0));
     for (name, child) in folders {
         let mut label = name.clone();
         let mut child_path = path.join(name);
         let mut node = child;
         // compressedObjectTreeModel.ts: a folder whose only child is a folder joins it.
         while compact && node.resources.is_empty() && node.folders.len() == 1 {
-            let (next_name, next) = node.folders.iter().next().expect("one folder");
+            let (next_name, next) = &node.folders[0];
             label = format!("{label}/{next_name}");
             child_path = child_path.join(next_name);
             node = next;
@@ -276,6 +296,16 @@ mod tests {
         let paths: Vec<PathBuf> = resources.iter().map(resource_path).collect();
         assert_eq!(folder_resources(Path::new("/r/src"), &paths), [0, 1, 4, 3]);
         assert_eq!(folder_resources(Path::new("/r/src/deep"), &paths), [1, 4]);
+    }
+
+    #[test]
+    fn wide_scm_tree_preserves_folder_and_resource_order() {
+        let paths: Vec<PathBuf> = (0..10_000).rev().map(|index| PathBuf::from(format!("/r/folder-{index:05}/file.txt"))).collect();
+        let rows = tree_rows(Path::new("/r"), &paths, true, &|_| false);
+        assert_eq!(rows.len(), 20_000);
+        assert_eq!(rows[0], TreeRow::Folder { path: "folder-00000".into(), label: "folder-00000".into(), depth: 0 });
+        assert_eq!(rows[1], TreeRow::Resource { index: 9_999, depth: 1 });
+        assert_eq!(folder_resources(Path::new("/r"), &paths), (0..10_000).collect::<Vec<_>>());
     }
 
     #[test]
