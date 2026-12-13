@@ -1,0 +1,110 @@
+name: macOS Release
+
+# Run when this workflow is first installed, or manually for a subsequent release.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/macos-release.yml']
+  workflow_dispatch:
+    inputs:
+      release:
+        description: RSCode build number (the fourth part of the release tag)
+        required: true
+        default: '2'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      BUILD_NUMBER: ${{ inputs.release || '2' }}
+      GH_TOKEN: ${{ github.token }}
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_RELEASE_DEBUG: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Validate version
+        run: |
+          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          echo "TAG=v1.150.0.$BUILD_NUMBER" >> "$GITHUB_ENV"
+          if gh release view "v1.150.0.$BUILD_NUMBER" >/dev/null 2>&1; then
+            echo "::error::Release already exists; use a new build number"
+            exit 1
+          fi
+      - uses: ./.github/actions/setup
+        with:
+          save-rust-cache: false
+      - name: Compile and test
+        working-directory: native
+        run: |
+          cargo test -p app --locked scm
+          cargo test -p app --locked webview
+          cargo test -p app --locked media_preview
+          cargo test -p app --locked indexed_scm_guide_parents
+          cargo build --release -p app --locked
+      - name: Obtain reference document associations and built-in extensions
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/vscode.zip" https://update.code.visualstudio.com/1.150.0/darwin-arm64/stable
+          mkdir -p "$RUNNER_TEMP/vscode-reference/.build/electron"
+          ditto -x -k "$RUNNER_TEMP/vscode.zip" "$RUNNER_TEMP/vscode-reference/.build/electron"
+          reference="$RUNNER_TEMP/vscode-reference/.build/electron"
+          test -f "$reference/Visual Studio Code.app/Contents/Info.plist"
+          mv "$reference/Visual Studio Code.app" "$reference/Code - OSS.app"
+          echo "REF=$RUNNER_TEMP/vscode-reference" >> "$GITHUB_ENV"
+          echo "VSCODE_GPUI_EXTENSIONS=$reference/Code - OSS.app/Contents/Resources/app/extensions" >> "$GITHUB_ENV"
+      - name: Package and verify Apple silicon app
+        run: |
+          export PRODUCT="$(printf '{"release":%s,"updateUrl":"https://github.com/%s/releases","releaseNotesUrl":"https://github.com/%s/releases"}' "$BUILD_NUMBER" "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY")"
+          # The existing packager also runs Gatekeeper assessment; an ad-hoc signature cannot pass
+          # distribution assessment. Require its archive and independent strict signature verification.
+          result=0
+          port/tools/package-app || result=$?
+          app=native/target/RSCode.app
+          zip="native/target/RSCode-1.150.0.$BUILD_NUMBER-darwin-arm64.zip"
+          test -f "$zip"
+          codesign --verify --deep --strict "$app"
+          unzip -tq "$zip"
+          if [[ "$result" != 0 ]]; then
+            echo "::notice::Package is ad-hoc signed; Gatekeeper distribution assessment did not pass."
+          fi
+          staging="$RUNNER_TEMP/dmg-root"
+          mkdir -p "$staging"
+          ditto "$app" "$staging/RSCode.app"
+          ln -s /Applications "$staging/Applications"
+          dmg="native/target/RSCode-1.150.0.$BUILD_NUMBER-darwin-arm64.dmg"
+          hdiutil create -volname RSCode -srcfolder "$staging" -format UDZO -ov "$dmg"
+          hdiutil verify "$dmg"
+          (cd native/target && shasum -a 256 "$(basename "$zip")" "$(basename "$dmg")" > SHA256SUMS-macos.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-arm64
+          path: |
+            native/target/RSCode-*-darwin-arm64.zip
+            native/target/RSCode-*-darwin-arm64.dmg
+            native/target/darwin-arm64*.json
+            native/target/SHA256SUMS-macos.txt
+          if-no-files-found: error
+      - name: Publish release after successful tests and package verification
+        run: |
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          ## Changes
+
+          - SCM: virtualized large change lists and cached tree projections (#1).
+          - Webview: defensive initialization and failure handling for Markdown, extension details and image previews (#2).
+
+          ## macOS
+
+          Apple silicon (arm64) DMG and ZIP. This CI build is ad-hoc signed, not Developer ID signed or Apple notarized. Gatekeeper may block it; the SHA-256 checksums are included. Intel and other platforms are not included in this release.
+
+          The release job runs focused Rust tests and package integrity checks; these do not replace manual native GUI regression testing.
+          EOF
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "RSCode ${TAG#v}" --notes-file "$RUNNER_TEMP/release-notes.md" --latest \
+            native/target/RSCode-*-darwin-arm64.dmg native/target/RSCode-*-darwin-arm64.zip native/target/darwin-arm64*.json native/target/SHA256SUMS-macos.txt
