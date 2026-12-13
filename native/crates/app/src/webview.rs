@@ -95,7 +95,7 @@ pub struct Webview {
 impl Webview {
     /// A hidden webview over `window` loading the host page; `origin` is the webview's `this.origin`, the salt of its host name.
     pub fn new(window: &gpui::Window, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
-        let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events });
+        let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events, failure: RefCell::default() });
         let native = Native::new(window, resources.clone(), host_page_url(id, origin, extension_id));
         Webview { native, resources, pending: Some(Vec::new()) }
     }
@@ -104,7 +104,7 @@ impl Webview {
     /// `element` in place of `place`, and the view has the keyboard while `focus_handle` is focused.
     #[allow(clippy::too_many_arguments, reason = "new's inputs and the App the element is made in")]
     pub fn new_element(window: &mut gpui::Window, cx: &mut gpui::App, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
-        let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events });
+        let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events, failure: RefCell::default() });
         let url = host_page_url(id, origin, extension_id);
         #[cfg(target_os = "macos")]
         let native = Native::element(window, cx, resources.clone(), url);
@@ -135,8 +135,14 @@ impl Webview {
         }
     }
 
+    /// The first failure of this native instance. The owner stops placing the failed view and draws the error.
+    pub fn failure(&self) -> Option<String> {
+        self.resources.failure.borrow().clone()
+    }
+
     /// `webviewElement.ts` `_send`: posts `{ channel, args }` on the host page's port.
     pub fn send(&mut self, channel: &str, data: Value) {
+        if self.resources.failure.borrow().is_some() { return; }
         let script = format!("globalThis.__vscodeWebviewHost.post({}, {})", json!(channel), data);
         match &mut self.pending {
             Some(pending) => pending.push(script),
@@ -146,6 +152,10 @@ impl Webview {
 
     /// The host page posted `webview-ready`: messages queued before go out now.
     pub fn did_become_ready(&mut self) {
+        if self.resources.failure.borrow().is_some() {
+            self.pending = None;
+            return;
+        }
         for script in self.pending.take().unwrap_or_default() {
             self.native.evaluate(&script);
         }
@@ -238,13 +248,26 @@ struct Resources {
     roots: RefCell<Vec<files::Resource>>,
     /// Where host page messages go, and resources of extension file system providers are asked for.
     events: UnboundedSender<WebviewEvent>,
+    failure: RefCell<Option<String>>,
 }
 
 impl Resources {
+    /// Native initialization and host-page failures are terminal for this instance, not for the app.
+    fn fail(&self, message: String) {
+        if self.failure.borrow().is_some() { return; }
+        eprintln!("[webview] {}: {message}", self.id);
+        *self.failure.borrow_mut() = Some(message.clone());
+        let _ = self.events.unbounded_send(WebviewEvent { id: self.id.clone(), channel: "native-load-error".into(), data: json!({ "message": message }), read: None });
+    }
+
     /// A `{ channel, data }` text the bridge script posted to the native message handler.
     fn receive(&self, text: &str) {
         if let Some(event) = host_message(&self.id, text) {
-            let _ = self.events.unbounded_send(event);
+            if event.channel == "fatal-error" {
+                self.fail(event.data["message"].as_str().unwrap_or("Webview host page failed").to_owned());
+            } else {
+                let _ = self.events.unbounded_send(event);
+            }
         }
     }
 
@@ -258,10 +281,16 @@ impl Resources {
             // `join` puts a drive (`C:/`) or UNC path in place of pre_dir: only plain names stay inside it.
             let inside = Path::new(name).components().all(|component| matches!(component, Component::Normal(_)));
             let file = self.pre_dir.join(name);
-            respond(match inside.then(|| std::fs::read(&file)) {
+            let response = match inside.then(|| std::fs::read(&file)) {
                 Some(Ok(bytes)) => (200, vec![("Content-Type", mime_type(&file).to_string())], bytes),
-                _ => (404, Vec::new(), Vec::new()),
-            });
+                _ => {
+                    if matches!(name, "index.html" | "fake.html") {
+                        self.fail(format!("Required Webview host asset is missing: {name}"));
+                    }
+                    (404, Vec::new(), Vec::new())
+                }
+            };
+            respond(response);
             return true;
         }
         if !is_subdomain(host, RESOURCE_AUTHORITY) {
@@ -677,6 +706,17 @@ const BRIDGE_SCRIPT: &str = concat!(
     return { message: JSON.parse(message, transfer.length ? revive : undefined), transfer };
   };
   let port;
+  // Before the ready handshake, the host page cannot report its own startup failure through the port.
+  // After it, the upstream shell reports fatal errors itself.
+  const startupFailed = message => {
+    if (!port) {
+      native.postMessage(JSON.stringify({ channel: 'fatal-error', data: { message: String(message) } }));
+    }
+  };
+  window.addEventListener('error', event => {
+    if (event instanceof ErrorEvent) startupFailed(event.message || 'Webview host script failed');
+  });
+  window.addEventListener('unhandledrejection', event => startupFailed(event.reason || 'Webview host initialization failed'));
   window.postMessage = (message, _origin, transfer) => {
     if (port || !message || message.channel !== 'webview-ready' || !transfer || !transfer[0]) {
       return;
@@ -877,6 +917,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn webview_failure_is_reported_once_and_keeps_first_error() {
+        let (events, mut receiver) = futures::channel::mpsc::unbounded();
+        let resources = Resources { id: "preview".into(), pre_dir: PathBuf::new(), roots: RefCell::default(), events, failure: RefCell::default() };
+        resources.fail("initialization failed".into());
+        resources.fail("second failure".into());
+        let event = receiver.try_next().unwrap().unwrap();
+        assert_eq!(event.channel, "native-load-error");
+        assert_eq!(event.data["message"], "initialization failed");
+        assert_eq!(resources.failure.borrow().as_deref(), Some("initialization failed"));
+        assert!(receiver.try_next().is_err());
+    }
+
+    #[test]
     fn hashes_the_parent_origin_as_index_html_checks_it() {
         // index.html's inlined `parentOriginHash` run under Bun with the same arguments.
         assert_eq!(parent_origin_hash(PARENT_ORIGIN, "abc"), "003bfr8fddskskjr7sckuom7b7mci25b6n20ugb6ls6e92cu23f0");
@@ -921,7 +974,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.join("secret"), root.join("link")).unwrap();
         let (events, _receiver) = futures::channel::mpsc::unbounded();
-        let resources = Resources { id: "1".into(), pre_dir, roots: RefCell::new(file_roots(std::slice::from_ref(&root))), events };
+        let resources = Resources { id: "1".into(), pre_dir, roots: RefCell::new(file_roots(std::slice::from_ref(&root))), events, failure: RefCell::default() };
         let status = |host: &str, path: &str| {
             let answer = Rc::new(RefCell::new(None));
             let sink = answer.clone();

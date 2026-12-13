@@ -186,7 +186,7 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
     unsafe { configuration.preferences().setElementFullscreenEnabled(true) };
     // SAFETY: a getter on the configuration made above, on the main thread.
     let content = unsafe { configuration.userContentController() };
-    let bridge = MessageHandler::new(mtm, resources);
+    let bridge = MessageHandler::new(mtm, resources.clone());
     // SAFETY: main thread; the controller retains `bridge` and the script, and MESSAGE_HANDLER is added once per configuration.
     unsafe {
         content.addScriptMessageHandler_name(ProtocolObject::from_ref(&*bridge), &NSString::from_str(MESSAGE_HANDLER));
@@ -201,15 +201,23 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
     unsafe {
         // The page background shows until the host page paints, as the transparent iframe does upstream.
         view.setValue_forKey(Some(no), &NSString::from_str("drawsBackground"));
-        view.setInspectable(true);
+        // setInspectable was introduced in macOS 13.3, but the app also runs on 13.0–13.2.
+        if view.respondsToSelector(sel!(setInspectable:)) {
+            view.setInspectable(true);
+        }
     }
 
     let url = objc2_foundation::NSURL::URLWithString(&NSString::from_str(&url)).expect("host page URL");
     let request = objc2_foundation::NSURLRequest::requestWithURL(&url);
     let loading = view.clone();
+    let failed = resources.clone();
     let loaded = RcBlock::new(move |rules: *mut WKContentRuleList, error: *mut NSError| {
         // SAFETY: WebKit passes a rule list or an error.
-        let rules = unsafe { rules.as_ref() }.unwrap_or_else(|| panic!("HTTP_LOOPBACK_ONLY_RULES: {:?}", unsafe { error.as_ref() }));
+        let Some(rules) = (unsafe { rules.as_ref() }) else {
+            // SAFETY: the callback's optional NSError lives for the call.
+            resources.fail(format!("Unable to install Webview content rules: {:?}", unsafe { error.as_ref() }));
+            return;
+        };
         // SAFETY: WebKit calls this on the main thread with `rules` non-null (checked above).
         unsafe {
             content.addContentRuleList(rules);
@@ -217,7 +225,10 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
         }
     });
     // SAFETY: `mtm` proves the main thread.
-    let store = unsafe { WKContentRuleListStore::defaultStore(mtm) }.expect("a default content rule list store");
+    let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm) }) else {
+        failed.fail("Unable to open the Webview content rule store".into());
+        return view;
+    };
     // SAFETY: the store copies the block; the strings are alive for the call.
     unsafe { store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&NSString::from_str("http-loopback-only")), Some(&NSString::from_str(HTTP_LOOPBACK_ONLY_RULES)), Some(&loaded)) };
     // The scheme and message handlers are retained by the configuration the view copied.

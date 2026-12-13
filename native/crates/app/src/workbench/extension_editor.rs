@@ -198,7 +198,7 @@ impl Workbench {
             };
             let Some(Ok(text)) = markdown else { continue };
             if let Some((_, webview)) = &editor.webview {
-                if covered {
+                if covered || webview.failure().is_some() {
                     webview.hide();
                 }
                 continue;
@@ -240,6 +240,12 @@ impl Workbench {
         let Some((_, webview)) = &mut editor.webview else { return };
         match channel {
             "webview-ready" => webview.did_become_ready(),
+            "native-load-error" => {
+                if webview.failure().is_some() {
+                    webview.hide();
+                    cx.notify();
+                }
+            }
             "did-focus" => {
                 webview.take_keyboard();
                 window.blur(cx);
@@ -474,6 +480,12 @@ impl Workbench {
     fn extension_markdown_area(&self, webview: Option<&Webview>, markdown: &Markdown, no_content: &str) -> Div {
         if let Some(Err(())) = markdown {
             return div().flex_1().child(div().ml(px(20.)).mt(px(13.)).child(no_content.to_owned()));
+        }
+        if let Some(error) = webview.and_then(Webview::failure) {
+            return self.webview_error_body(&error);
+        }
+        if !crate::webview::supported() && matches!(markdown, Some(Ok(_))) {
+            return self.webview_error_body("The native Webview runtime is unavailable.");
         }
         // `place` unhides the view: a covered one stays hidden.
         let view = webview.filter(|_| !self.webview_covered()).map(Webview::view);

@@ -192,25 +192,28 @@ impl Drop for Native {
 /// Makes the environment, then the controller in `host`, then loads `url` once the bridge script is in place.
 fn create(host: Rc<Host>, resources: Rc<Resources>, url: String) {
     let folder = data_folder();
+    let failure = resources.clone();
     let created = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, environment| {
-        result.inspect_err(|error| eprintln!("[webview] WebView2: {error}"))?;
-        let environment = environment.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+        result.inspect_err(|error| resources.fail(format!("WebView2 environment: {error}")))?;
+        let environment = environment.ok_or_else(|| windows::core::Error::from(E_POINTER)).inspect_err(|error| resources.fail(format!("WebView2 environment: {error}")))?;
         if host.closed.get() {
             return Ok(());
         }
         let hwnd = host.hwnd;
         let controller_environment = environment.clone();
+        let failure = resources.clone();
         let made = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
-            result.inspect_err(|error| eprintln!("[webview] WebView2: {error}"))?;
-            let controller = controller.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
-            attach(&host, &controller_environment, controller, resources, url).inspect_err(|error| eprintln!("[webview] WebView2: {error}"))
+            result.inspect_err(|error| resources.fail(format!("WebView2 controller: {error}")))?;
+            let controller = controller.ok_or_else(|| windows::core::Error::from(E_POINTER)).inspect_err(|error| resources.fail(format!("WebView2 controller: {error}")))?;
+            let failed = resources.clone();
+            attach(&host, &controller_environment, controller, resources, url).inspect_err(|error| failed.fail(format!("WebView2 initialization: {error}")))
         }));
         // SAFETY: the host window is alive: `closed` is not set.
-        unsafe { environment.CreateCoreWebView2Controller(hwnd, &made) }.inspect_err(|error| eprintln!("[webview] WebView2: {error}"))
+        unsafe { environment.CreateCoreWebView2Controller(hwnd, &made) }.inspect_err(|error| failure.fail(format!("WebView2 controller: {error}")))
     }));
     // SAFETY: the completion handler runs on this thread from GPUI's message loop.
     if let Err(error) = unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, None::<&ICoreWebView2EnvironmentOptions>, &created) } {
-        eprintln!("[webview] WebView2: {error}");
+        failure.fail(format!("WebView2 environment: {error}"));
     }
 }
 
@@ -230,12 +233,16 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
             return controller.Close();
         }
         // The page background shows until the host page paints, as the transparent iframe does upstream.
-        controller.cast::<ICoreWebView2Controller2>()?.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 })?;
+        if let Ok(controller) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = controller.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 });
+        }
         let webview = controller.CoreWebView2()?;
         let settings = webview.Settings()?;
         settings.SetIsStatusBarEnabled(false)?;
         // Chromium's own keys (Ctrl+F, Ctrl+P, F5) stay off, as in Electron's webview; editing keys still work.
-        settings.cast::<ICoreWebView2Settings3>()?.SetAreBrowserAcceleratorKeysEnabled(false)?;
+        if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
+            let _ = settings.SetAreBrowserAcceleratorKeysEnabled(false);
+        }
 
         // A filter's `*` matches any text, `/` included: the handler checks the host itself.
         for filter in [format!("https://*.{HOST_SITE}/*"), format!("https://*.{RESOURCE_AUTHORITY}/*")] {
@@ -248,6 +255,7 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
         let mut token = 0;
         let requested_environment = environment.clone();
         let requested_resources = resources.clone();
+        let message_resources = resources.clone();
         webview.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| match args {
                 Some(args) => answer(&requested_environment, &requested_resources, args).inspect_err(|error| eprintln!("[webview] WebView2: {error}")),
@@ -268,7 +276,7 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
                 if args.TryGetWebMessageAsString(&mut text).is_err() {
                     return Ok(());
                 }
-                resources.receive(&take_pwstr(text));
+                message_resources.receive(&take_pwstr(text));
                 Ok(())
             })),
             &mut token,
@@ -285,15 +293,16 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
         )?;
 
         // A host page that fails to load posts nothing, so the workbench would wait on it without a word.
+        let navigation_resources = resources.clone();
         webview.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(|_, args| {
+            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut success = windows::core::BOOL::default();
                 args.IsSuccess(&mut success)?;
                 if !success.as_bool() {
                     let mut status = Default::default();
                     args.WebErrorStatus(&mut status)?;
-                    eprintln!("[webview] WebView2: navigation failed, COREWEBVIEW2_WEB_ERROR_STATUS {}", status.0);
+                    navigation_resources.fail(format!("WebView2 navigation failed: {}", status.0));
                 }
                 Ok(())
             })),
@@ -301,12 +310,13 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
         )?;
 
         // A crashed or killed browser or renderer process posts nothing either.
+        let process_resources = resources.clone();
         webview.add_ProcessFailed(
-            &ProcessFailedEventHandler::create(Box::new(|_, args| {
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = Default::default();
                 args.ProcessFailedKind(&mut kind)?;
-                eprintln!("[webview] WebView2: process failed, COREWEBVIEW2_PROCESS_FAILED_KIND {}", kind.0);
+                process_resources.fail(format!("WebView2 process failed: {}", kind.0));
                 Ok(())
             })),
             &mut token,
@@ -314,8 +324,8 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
 
         let loading = webview.clone();
         let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |result, _| {
-            result?;
-            loading.Navigate(&HSTRING::from(url)).inspect_err(|error| eprintln!("[webview] WebView2: {error}"))
+            result.inspect_err(|error| resources.fail(format!("WebView2 bridge script: {error}")))?;
+            loading.Navigate(&HSTRING::from(url)).inspect_err(|error| resources.fail(format!("WebView2 navigation: {error}")))
         }));
         webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(bridge_script()), &added)?;
 

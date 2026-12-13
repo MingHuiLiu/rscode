@@ -289,12 +289,19 @@ impl Offscreen {
         if region.is_empty() {
             return;
         }
-        let Some((bytes, stride)) = self.read(region) else { return };
+        let Some((bytes, stride)) = self.read(region) else {
+            // GTK may not have allocated its offscreen surface on the first frame.
+            state.damage = Some(region);
+            return;
+        };
         if rebuild {
             if let Some((texture, _)) = state.texture.take() {
                 window.remove_dynamic_texture(texture);
             }
             state.texture = window.create_dynamic_texture(shown.size, &bytes, stride).ok().map(|texture| (texture, shown.size));
+            if state.texture.is_none() {
+                state.damage = Some(shown);
+            }
             window.refresh();
             return;
         }
@@ -539,16 +546,17 @@ impl Native {
 
         let content = UserContentManager::new();
         content.register_script_message_handler(MESSAGE_HANDLER);
+        let messages = resources.clone();
         content.connect_script_message_received(Some(MESSAGE_HANDLER), move |_, result| {
             let Some(text) = result.js_value().map(|value| value.to_string()) else { return };
-            resources.receive(&text);
+            messages.receive(&text);
         });
         content.add_script(&UserScript::new(BRIDGE_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
 
         let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
         // The page background shows until the host page paints, as the transparent iframe does upstream.
         web.set_background_color(&gdk::RGBA::new(0., 0., 0., 0.));
-        load_with_http_rules(&web, &content, url);
+        load_with_http_rules(&web, &content, url, resources);
         Native { view: Offscreen::new(web), content, proxy }
     }
 
@@ -604,16 +612,26 @@ impl Native {
 }
 
 /// Loads `url` in `view` once HTTP_LOOPBACK_ONLY_RULES are a filter of `content`; webkit2gtk-rs binds no filter store.
-fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager, url: String) {
+fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager, url: String, resources: Rc<Resources>) {
     unsafe extern "C" fn saved(store: *mut glib::gobject_ffi::GObject, result: *mut gio::ffi::GAsyncResult, data: glib::ffi::gpointer) {
         // SAFETY: `data` is the box made below, `store` the filter store it saved to.
-        let (view, content, url) = *unsafe { Box::from_raw(data as *mut (webkit2gtk::WebView, UserContentManager, String)) };
+        let (view, content, url, resources) = *unsafe { Box::from_raw(data as *mut (webkit2gtk::WebView, UserContentManager, String, Rc<Resources>)) };
         let mut error = std::ptr::null_mut();
         // SAFETY: `store` and `result` are what GIO passed this callback; `error` is a local the call fills.
         let filter = unsafe { webkit2gtk::ffi::webkit_user_content_filter_store_save_finish(store.cast(), result, &mut error) };
-        // SAFETY: a null filter means the call set `error`, owned by us.
-        assert!(!filter.is_null(), "HTTP_LOOPBACK_ONLY_RULES: {}", unsafe { glib::Error::from_glib_full(error) });
-        // SAFETY: `filter` is non-null (asserted above); the manager takes its own reference, so ours is dropped here.
+        if filter.is_null() {
+            let message = if error.is_null() {
+                "unknown error".to_owned()
+            } else {
+                // SAFETY: save_finish returned the owned GError in error.
+                let error = unsafe { glib::Error::from_glib_full(error) };
+                error.to_string()
+            };
+            // Fail closed: never load extension content without the loopback-only rules.
+            resources.fail(format!("Unable to install Webview content rules: {message}"));
+            return;
+        }
+        // SAFETY: filter is non-null; the manager takes its own reference, so ours is dropped here.
         unsafe {
             webkit2gtk::ffi::webkit_user_content_manager_add_filter(content.to_glib_none().0, filter);
             webkit2gtk::ffi::webkit_user_content_filter_unref(filter);
@@ -621,8 +639,12 @@ fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager
         view.load_uri(&url);
     }
     let path = glib::user_cache_dir().join("rscode").join("webview-content-filters");
+    if let Err(error) = std::fs::create_dir_all(&path) {
+        resources.fail(format!("Unable to create Webview content rule store: {error}"));
+        return;
+    }
     let rules = glib::Bytes::from_static(HTTP_LOOPBACK_ONLY_RULES.as_bytes());
-    let data = Box::into_raw(Box::new((view.clone(), content.clone(), url)));
+    let data = Box::into_raw(Box::new((view.clone(), content.clone(), url, resources)));
     // SAFETY: webkit_user_content_filter_store_save (WebKitGTK 2.24+) holds the store until `saved` runs.
     unsafe {
         let store = webkit2gtk::ffi::webkit_user_content_filter_store_new(path.to_glib_none().0);
