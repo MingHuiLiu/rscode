@@ -922,11 +922,11 @@ mod tests {
         let resources = Resources { id: "preview".into(), pre_dir: PathBuf::new(), roots: RefCell::default(), events, failure: RefCell::default() };
         resources.fail("initialization failed".into());
         resources.fail("second failure".into());
-        let event = receiver.try_next().unwrap().unwrap();
+        let event = receiver.try_recv().unwrap();
         assert_eq!(event.channel, "native-load-error");
         assert_eq!(event.data["message"], "initialization failed");
         assert_eq!(resources.failure.borrow().as_deref(), Some("initialization failed"));
-        assert!(receiver.try_next().is_err());
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

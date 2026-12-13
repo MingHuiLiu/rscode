@@ -101,3 +101,5 @@ A panel outlives its webview. `WebviewPanel` holds the HTML, options and state; 
 - `port/tools/cargo-test -p app webview_views` and `port/tools/cargo-test -p app custom_documents`: the other panel kinds.
 - `port/tools/studio --lane 'port/tools/webview-check'`: the fixture extension `port/fixtures/extensions/webview-tests` in the port and in the reference, one line per check. It covers messages with ArrayBuffers both ways and resource loads in a real view.
 - `cargo gc clippy --workspace --all-targets --locked -- -D warnings` after a change to `unsafe` code.
+
+Native initialization failures and missing host assets are terminal for the individual `Webview` instance (`app/src/webview.rs::Resources::fail`). They are not panics: the Changes image preview, Markdown Preview and extension README show an error instead of an empty native view. On WebKit the content filter is mandatory; a failed filter store never loads extension content. The Linux filter callback checks that the view is still alive before loading it, and an offscreen texture upload retries after a transient allocation failure. Reopening an editor creates a new instance.

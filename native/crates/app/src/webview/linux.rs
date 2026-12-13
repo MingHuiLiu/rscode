@@ -179,17 +179,20 @@ impl Offscreen {
         let device = |pixels: Pixels| DevicePixels((f32::from(pixels) * scale).round() as i32);
         let visible = clip.intersect(&frame);
         let shown = Bounds::new(point(device(visible.origin.x - frame.origin.x), device(visible.origin.y - frame.origin.y)), size(device(visible.size.width), device(visible.size.height)));
-        {
+        let zoom_changed = {
             let mut state = self.state.borrow_mut();
             state.window = Some(Window::window_handle(window));
-            if state.zoom != zoom {
-                state.zoom = zoom;
-                self.web.set_zoom_level(zoom);
-            }
+            let zoom_changed = state.zoom != zoom;
+            state.zoom = zoom;
             if state.shown != shown {
                 state.shown = shown;
                 state.damage = Some(shown);
             }
+            zoom_changed
+        };
+        // WebKit can emit GTK damage synchronously; do not hold a mutable state borrow across the call.
+        if zoom_changed {
+            self.web.set_zoom_level(zoom);
         }
         let pieces = |rects: &[Bounds<Pixels>]| -> Vec<Bounds<Pixels>> { rects.iter().map(|rect| rect.intersect(&visible)).filter(|rect| !rect.is_empty()).flat_map(|rect| subtract(rect, hole)).collect() };
         let (painted, hit) = (pieces(&[visible]), pieces(&hit_rects));
@@ -522,6 +525,7 @@ pub(super) struct Native {
     view: View,
     content: UserContentManager,
     proxy: gio::SocketService,
+    closed: Rc<Cell<bool>>,
 }
 
 impl Native {
@@ -556,8 +560,9 @@ impl Native {
         let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
         // The page background shows until the host page paints, as the transparent iframe does upstream.
         web.set_background_color(&gdk::RGBA::new(0., 0., 0., 0.));
-        load_with_http_rules(&web, &content, url, resources);
-        Native { view: Offscreen::new(web), content, proxy }
+        let closed = Rc::new(Cell::new(false));
+        load_with_http_rules(&web, &content, url, resources, closed.clone());
+        Native { view: Offscreen::new(web), content, proxy, closed }
     }
 
     pub(super) fn view(&self) -> View {
@@ -612,10 +617,10 @@ impl Native {
 }
 
 /// Loads `url` in `view` once HTTP_LOOPBACK_ONLY_RULES are a filter of `content`; webkit2gtk-rs binds no filter store.
-fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager, url: String, resources: Rc<Resources>) {
+fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager, url: String, resources: Rc<Resources>, closed: Rc<Cell<bool>>) {
     unsafe extern "C" fn saved(store: *mut glib::gobject_ffi::GObject, result: *mut gio::ffi::GAsyncResult, data: glib::ffi::gpointer) {
         // SAFETY: `data` is the box made below, `store` the filter store it saved to.
-        let (view, content, url, resources) = *unsafe { Box::from_raw(data as *mut (webkit2gtk::WebView, UserContentManager, String, Rc<Resources>)) };
+        let (view, content, url, resources, closed) = *unsafe { Box::from_raw(data as *mut (webkit2gtk::WebView, UserContentManager, String, Rc<Resources>, Rc<Cell<bool>>)) };
         let mut error = std::ptr::null_mut();
         // SAFETY: `store` and `result` are what GIO passed this callback; `error` is a local the call fills.
         let filter = unsafe { webkit2gtk::ffi::webkit_user_content_filter_store_save_finish(store.cast(), result, &mut error) };
@@ -628,15 +633,21 @@ fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager
                 error.to_string()
             };
             // Fail closed: never load extension content without the loopback-only rules.
-            resources.fail(format!("Unable to install Webview content rules: {message}"));
+            if !closed.get() {
+                resources.fail(format!("Unable to install Webview content rules: {message}"));
+            }
             return;
         }
         // SAFETY: filter is non-null; the manager takes its own reference, so ours is dropped here.
         unsafe {
-            webkit2gtk::ffi::webkit_user_content_manager_add_filter(content.to_glib_none().0, filter);
+            if !closed.get() {
+                webkit2gtk::ffi::webkit_user_content_manager_add_filter(content.to_glib_none().0, filter);
+            }
             webkit2gtk::ffi::webkit_user_content_filter_unref(filter);
         }
-        view.load_uri(&url);
+        if !closed.get() {
+            view.load_uri(&url);
+        }
     }
     let path = glib::user_cache_dir().join("rscode").join("webview-content-filters");
     if let Err(error) = std::fs::create_dir_all(&path) {
@@ -644,7 +655,7 @@ fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager
         return;
     }
     let rules = glib::Bytes::from_static(HTTP_LOOPBACK_ONLY_RULES.as_bytes());
-    let data = Box::into_raw(Box::new((view.clone(), content.clone(), url, resources)));
+    let data = Box::into_raw(Box::new((view.clone(), content.clone(), url, resources, closed)));
     // SAFETY: webkit_user_content_filter_store_save (WebKitGTK 2.24+) holds the store until `saved` runs.
     unsafe {
         let store = webkit2gtk::ffi::webkit_user_content_filter_store_new(path.to_glib_none().0);
@@ -655,6 +666,7 @@ fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager
 
 impl Drop for Native {
     fn drop(&mut self) {
+        self.closed.set(true);
         self.content.unregister_script_message_handler(MESSAGE_HANDLER);
         self.release_keyboard();
         self.proxy.stop();

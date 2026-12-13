@@ -620,11 +620,11 @@ impl Workbench {
                 self.show_context_menu(crate::menus::MenuId::WebviewContext, &context, anchor, vec![Value::Object(arg)], window, cx);
             }
             "native-load-error" => {
-                if let Some(webview) = &panel.webview {
-                    if webview.failure().is_some() {
-                        webview.hide();
-                        cx.notify();
-                    }
+                if let Some(webview) = &panel.webview
+                    && webview.failure().is_some()
+                {
+                    webview.hide();
+                    cx.notify();
                 }
             }
             "fatal-error" => eprintln!("[webview] {}: {}", event.id, data["message"].as_str().unwrap_or_default()),
